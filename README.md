@@ -3,6 +3,7 @@ Interpolating natural cubic splines using PyTorch. Includes support for:
 - Batching
 - GPU support and backpropagation via PyTorch
 - Support for missing values (represent them as NaN)
+- Support for entirely missing channels via a shared, learnable reference curve
 - Evaluating the first derivative of the spline
 
 ## Installation
@@ -85,6 +86,17 @@ The derivative of the spline at a point may be calculated via `spline.derivative
 #### Missing values
 
 Support for missing values is done by setting that element of `x` to `NaN`. In particular this allows for batching elements with different observation times: take `times` to be the observation times of all elements in the batch, and just set each element to have a missing observation `NaN` at the times of the observations of the other batch elements.
+
+A channel of a trajectory that is missing *every* observation is normally represented by a constant zero curve, which carries no learnable parameters: its value is always zero and backpropagation through an all-`NaN` trajectory fails. Pass a learnable `reference` instead:
+
+```python
+# reference has shape (length, input_channels) and is shared by every
+# trajectory in the batch; any shape broadcastable to x also works.
+reference = torch.randn(length, input_channels, requires_grad=True)
+coeffs = natural_cubic_spline_coeffs(t, x, reference=reference)
+```
+
+Then each fully-missing channel follows the spline of the corresponding reference channel, and gradients flow back into `reference`, accumulating the contribution of every trajectory that uses it. Splitting the batch into pieces and summing the gradients gives the same result as processing it all at once. Channels with at least one observation are unaffected and keep following their own data; the missing entries of `x` themselves receive no gradient. Omitting `reference` (or passing `reference=None`) preserves the previous zero-curve behaviour.
 
 ## Limitations
 

@@ -178,10 +178,23 @@ def _natural_cubic_spline_coeffs_with_missing_values_scalar(t, x):
             misc.cheap_stack(three_d_pieces, dim=0))
 
 
+def _natural_cubic_spline_coeffs(t, x):
+    # x has shape (..., length, input_channels), matching the public API.
+    # Returns the a, b, two_c, three_d coefficients, all of shape
+    # (..., input_channels, length - 1): the channel dimension is treated as a
+    # batch dimension while the interpolating polynomials are found.
+    if torch.isnan(x).any():
+        a, b, two_c, three_d = _natural_cubic_spline_coeffs_with_missing_values(t, x.transpose(-1, -2))
+    else:
+        # Can do things more quickly in this case.
+        a, b, two_c, three_d = _natural_cubic_spline_coeffs_without_missing_values(t, x.transpose(-1, -2))
+    return a, b, two_c, three_d
+
+
 # The mathematics of this are adapted from  http://mathworld.wolfram.com/CubicSpline.html, although they only treat the
 # case of each piece being parameterised by [0, 1]. (We instead take the length of each piece to be the difference in
 # time stamps.)
-def natural_cubic_spline_coeffs(t, x):
+def natural_cubic_spline_coeffs(t, x, reference=None):
     """Calculates the coefficients of the natural cubic spline approximation to the batch of controls given.
 
     Arguments:
@@ -189,6 +202,18 @@ def natural_cubic_spline_coeffs(t, x):
         x: tensor of values, of shape (..., length, input_channels), where ... is some number of batch dimensions. This
             is interpreted as a (batch of) paths taking values in an input_channels-dimensional real vector space, with
             length-many observations. Missing values are supported, and should be represented as NaNs.
+        reference: Optional tensor of reference values, of shape broadcastable to x (so for example either the same
+            shape as x, or just (length, input_channels) to share a single reference across the whole batch). It must be
+            observed on the same time grid t, and may itself contain NaNs where the reference is unobserved.
+
+            A channel of a trajectory that is entirely missing (every entry is NaN in x) is then represented by the
+            spline interpolating the corresponding reference values instead of the usual constant-zero curve. This
+            makes such channels learnable: gradients flow back into reference, accumulating contributions from every
+            trajectory that uses it. Channels with at least one observation are unaffected and continue to be
+            determined by their own observations. The missing entries of x themselves receive no gradient.
+
+            If reference is None (the default) then the previous behaviour is retained, i.e. an entirely missing
+            channel is represented by a constant zero curve.
 
     In particular, the support for missing values allows for batching together elements that are observed at
     different times; just set them to have missing values at each other's observation times.
@@ -216,13 +241,32 @@ def natural_cubic_spline_coeffs(t, x):
     """
     _validate_input(t, x)
 
-    if torch.isnan(x).any():
-        # Transpose because channels are a batch dimension for the purpose of finding interpolating polynomials.
-        # b, two_c, three_d have shape (..., channels, length - 1)
-        a, b, two_c, three_d = _natural_cubic_spline_coeffs_with_missing_values(t, x.transpose(-1, -2))
-    else:
-        # Can do things more quickly in this case.
-        a, b, two_c, three_d = _natural_cubic_spline_coeffs_without_missing_values(t, x.transpose(-1, -2))
+    a, b, two_c, three_d = _natural_cubic_spline_coeffs(t, x)
+
+    if reference is not None:
+        _validate_input(t, reference)
+        if reference.size(-1) != x.size(-1):
+            raise ValueError("The channel dimension of reference must equal that of x. They have shapes {} and {} "
+                             "respectively.".format(tuple(reference.shape), tuple(x.shape)))
+        try:
+            # Broadcast the reference up to the shape of x so that, for example, a single
+            # (length, input_channels) reference is shared across every element of the batch.
+            reference_broadcast = reference.expand_as(x)
+        except RuntimeError as e:
+            raise ValueError("reference with shape {} is not broadcastable to x with shape {}."
+                             .format(tuple(reference.shape), tuple(x.shape))) from e
+        # Channels that are missing every observation fall back on the reference curve. Everything else keeps the
+        # coefficients determined by its own observations, including channels that are only partially missing.
+        fully_missing = torch.isnan(x).all(dim=-2)
+        if fully_missing.any():
+            ref_a, ref_b, ref_two_c, ref_three_d = _natural_cubic_spline_coeffs(t, reference_broadcast)
+            # The coefficients currently have the channel dimension second-to-last:
+            # (..., input_channels, length - 1); move the mask to match so it selects whole channel curves.
+            channel_mask = fully_missing.unsqueeze(-1)
+            a = torch.where(channel_mask, ref_a, a)
+            b = torch.where(channel_mask, ref_b, b)
+            two_c = torch.where(channel_mask, ref_two_c, two_c)
+            three_d = torch.where(channel_mask, ref_three_d, three_d)
 
     # These all have shape (..., length - 1, channels)
     a = a.transpose(-1, -2)
