@@ -1,3 +1,9 @@
+0.0.4
+-----
+Added NaturalCubicSpline.integrate for directed, per-trajectory interval integration across multiple knot
+intervals. Endpoints may differ per trajectory, the result is differentiable with respect to both the spline
+coefficients and the endpoints, and adjacent intervals add up over their union while reversed intervals negate.
+
 0.0.2
 -----
 Upgraded things to a proper pip-installable project.

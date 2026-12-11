@@ -280,6 +280,60 @@ class NaturalCubicSpline:
         fractional_part = t - self._t[index]
         return fractional_part, index
 
+    def _time_like(self, value):
+        if torch.is_tensor(value):
+            return value
+        return torch.tensor(value, dtype=self._t.dtype, device=self._t.device)
+
+    def _antiderivative(self, point):
+        # Value at `point` of an antiderivative F of the spline, with F(self._t[0]) == 0, computed separately for
+        # every trajectory and channel. Every trajectory may supply its own point.
+        #
+        # On piece j we have f(x) = a_j + b_j h + c_j h^2 + d_j h^3 with h = x - self._t[j], so
+        #   F(u) = sum_{j < idx} integral of piece j
+        #          + a_idx h + b_idx h^2 / 2 + c_idx h^3 / 3 + d_idx h^4 / 4,
+        # where idx is the piece containing u. Points outside [self._t[0], self._t[-1]] are handled by extending
+        # the first/last piece, in the same way as `evaluate`.
+        maxlen = self._b.size(-2) - 1
+        index = (torch.bucketize(point.detach(), self._t) - 1).clamp(0, maxlen)
+        pieces = self._b.size(-2)
+        channels = self._b.size(-1)
+        # The point dimensions broadcast against the spline's batch dimensions, so each output entry pairs the
+        # corresponding trajectory with its own point. `gather` (rather than advanced indexing) is what keeps the
+        # contributions of distinct trajectories apart.
+        shape = torch.broadcast_shapes(index.shape, self._b.shape[:-2])
+        gather_index = (index.expand(shape)
+                        .unsqueeze(-1)
+                        .unsqueeze(-1)
+                        .expand(shape + (1, channels)))
+
+        def gather_coeff(coeff):
+            return coeff.expand(shape + (pieces, channels)).gather(-2, gather_index).squeeze(-2)
+
+        a = gather_coeff(self._a)
+        b = gather_coeff(self._b)
+        c = gather_coeff(self._c)
+        d = gather_coeff(self._d)
+        fractional_part = (point - self._t[index]).unsqueeze(-1)
+
+        # Integral of each whole piece, then the cumulative sum of all whole pieces preceding `idx`.
+        piece_lengths = (self._t[1:] - self._t[:-1]).unsqueeze(-1)
+        piece_integrals = (self._a * piece_lengths
+                           + self._b * piece_lengths ** 2 / 2
+                           + self._c * piece_lengths ** 3 / 3
+                           + self._d * piece_lengths ** 4 / 4)
+        cumulative = piece_integrals.cumsum(dim=-2).expand(shape + (pieces, channels))
+        zero = torch.zeros(shape + (1, channels), dtype=cumulative.dtype, device=cumulative.device)
+        # Entry j holds the sum of pieces 0, ..., j - 1, i.e. every whole piece strictly before piece j.
+        preceding = torch.cat([zero, cumulative], dim=-2)
+        preceding = preceding.gather(-2, gather_index).squeeze(-2)
+
+        partial = (a * fractional_part
+                   + b * fractional_part ** 2 / 2
+                   + c * fractional_part ** 3 / 3
+                   + d * fractional_part ** 4 / 4)
+        return preceding + partial
+
     def evaluate(self, t):
         fractional_part, index = self._interpret_t(t)
         fractional_part = fractional_part.unsqueeze(-1)
@@ -298,3 +352,29 @@ class NaturalCubicSpline:
         else:
             raise ValueError('Derivative is not implemented for orders greater than 2.')
         return deriv
+
+    def integrate(self, start, end):
+        """Computes the directed integral over [start, end] of the spline, separately for each trajectory and channel.
+
+        Arguments:
+            start: Tensor (or scalar) giving the lower end of each integration interval. Its shape must be
+                broadcastable with the batch dimensions of the spline, so that every trajectory may use its own
+                interval; a scalar applies the same interval to every trajectory.
+            end: Tensor (or scalar) giving the upper end of each integration interval, with the same shape
+                requirements as `start`.
+
+        Returns:
+            A tensor of shape (batch_dims, channels), where batch_dims is the result of broadcasting `start`,
+            `end` and the spline's batch dimensions. The result is the integral from `start` to `end` of the
+            corresponding trajectory. Reversing the interval reverses the sign, and adjacent intervals partition a
+            larger one: integrate(a, b) + integrate(b, c) == integrate(a, c). Intervals that extend beyond the
+            knot range use the same extension of the end pieces as `evaluate`. The computation is differentiable
+            with respect to both the spline coefficients and the interval endpoints.
+        """
+        start = self._time_like(start)
+        end = self._time_like(end)
+        # bucketize copies non-contiguous inputs internally; make the copy explicit to avoid a per-call warning
+        start = start.contiguous()
+        end = end.contiguous()
+        # F(end) - F(start); broadcasting keeps each output entry tied to its own trajectory and channel.
+        return self._antiderivative(end) - self._antiderivative(start)

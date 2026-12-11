@@ -4,6 +4,7 @@ Interpolating natural cubic splines using PyTorch. Includes support for:
 - GPU support and backpropagation via PyTorch
 - Support for missing values (represent them as NaN)
 - Evaluating the first derivative of the spline
+- Directed integration over per-trajectory intervals, including intervals spanning multiple knots
 
 ## Installation
 
@@ -81,6 +82,22 @@ The slow bit is done during `natural_cubic_spline_coeffs`. The fast bit is `Natu
 #### Derivatives
 
 The derivative of the spline at a point may be calculated via `spline.derivative`. (Not be confused with backpropagation, which is also supported through both `spline.evaluate` and `spline.derivative`.)
+
+#### Integration
+
+The directed integral of the spline over an interval may be calculated via `spline.integrate(start, end)`, which returns
+```
+integral from start to end of spline(x) dx
+```
+for every trajectory and channel. `start` and `end` may be scalars, or tensors whose shapes broadcast against the spline's batch dimensions, so each trajectory can integrate over its own interval in a single batched call. The integral is oriented: reversing the interval negates the result, and adjacent intervals partition a larger one (`integrate(a, b) + integrate(b, c) == integrate(a, c)`). Both the spline coefficients and the interval endpoints are differentiable, so the result can be backpropagated through.
+
+```python
+# one interval per trajectory: start and end have the spline's batch shape
+start = torch.tensor([0.1, 0.2])
+end = torch.tensor([0.7, 0.9])
+# out has shape (2, channels), with entry i integrating trajectory i only
+out = spline.integrate(start, end)
+```
 
 #### Missing values
 
